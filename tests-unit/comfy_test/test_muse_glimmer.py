@@ -8,7 +8,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 from safetensors.torch import save_file
-from tokenizers import Tokenizer, models
+from tokenizers import Tokenizer, models, pre_tokenizers
 
 from comfy.cli_args import args
 
@@ -129,6 +129,15 @@ def test_detect_and_normalize_state_dict():
     assert comfy.sd.detect_te_model(partial) != comfy.sd.TEModel.MUSE_GLIMMER_30B
     assert comfy.sd.detect_te_model({"model.layers.0.post_feedforward_layernorm.weight": torch.empty(2)}) == comfy.sd.TEModel.GEMMA_2_2B
     assert comfy.sd.detect_te_model({"text_model.encoder.layers.0.mlp.fc1.weight": torch.empty(2)}) == comfy.sd.TEModel.CLIP_L
+    # Negative disambiguation across Llama / Mistral / Qwen / Gemma3 / Gemma4 shapes.
+    for negative in (
+        {"model.layers.0.self_attn.q_proj.weight": torch.empty(4, 2), "model.norm.weight": torch.empty(2)},
+        {"model.layers.0.self_attn.q_proj.weight": torch.empty(4, 2), "model.layers.0.self_attn.q_norm.weight": torch.empty(2), "model.norm.weight": torch.empty(2)},
+        {"model.layers.0.linear_attn.in_proj_qkv.weight": torch.empty(4, 2), "model.norm.weight": torch.empty(2)},
+        {"model.layers.0.post_feedforward_layernorm.weight": torch.empty(2), "model.layers.0.self_attn.q_norm.weight": torch.empty(2), "model.norm.weight": torch.empty(2)},
+    ):
+        assert not muse.is_muse_state_dict(negative)
+        assert comfy.sd.detect_te_model(negative) != comfy.sd.TEModel.MUSE_GLIMMER_30B
 
 
 def test_checkpoint_config_ensures_eot_stop_token():
@@ -230,7 +239,7 @@ def test_per_block_graph_path_exact_parity_vs_eager(dtype):
         comfy.model_management.ENABLE_PYTORCH_ATTENTION = prev_attn
 
 
-def test_muse_norm_centered_weight_cache_invalidation():
+def test_muse_norm_centered_weight_updates():
     norm = muse.MuseNorm(64, 1e-5, centered=True, device="cpu", dtype=torch.bfloat16)
     with torch.no_grad():
         norm.weight.uniform_(-0.15, 0.15)
@@ -238,52 +247,32 @@ def test_muse_norm_centered_weight_cache_invalidation():
     with torch.no_grad():
         x = torch.randn(1, 3, 64, dtype=torch.bfloat16)
         y1 = norm(x)
-        assert norm._w_cache is not None
-        cached_ptr = norm._w_cache[3].data_ptr()
-        y2 = norm(x)
-        assert norm._w_cache[3].data_ptr() == cached_ptr
-        assert torch.equal(y1, y2)
+        expected1 = F.rms_norm(x.float(), (64,), norm.weight.float() + 1.0, 1e-5).to(torch.bfloat16)
+        assert torch.equal(y1, expected1)
 
-        # In-place mutation invalidates cache via tensor _version.
+        # In-place mutation is reflected immediately.
         norm.weight.add_(0.25)
+        y2 = norm(x)
+        expected2 = F.rms_norm(x.float(), (64,), norm.weight.float() + 1.0, 1e-5).to(torch.bfloat16)
+        assert torch.equal(y2, expected2)
+
+        # ComfyUI copy_to_param (mutates .data without changing _version or id) is reflected immediately.
+        patched = torch.full((64,), 0.75, dtype=torch.bfloat16)
+        comfy.utils.copy_to_param(norm, "weight", patched)
         y3 = norm(x)
-        expected_mut = F.rms_norm(x.float(), (64,), norm.weight.float() + 1.0, 1e-5).to(torch.bfloat16)
-        assert torch.equal(y3, expected_mut)
+        expected3 = F.rms_norm(x.float(), (64,), patched.float() + 1.0, 1e-5).to(torch.bfloat16)
+        assert torch.equal(y3, expected3)
 
-        # Replacing weight with a cloned tensor at a new data_ptr invalidates cache.
-        new_weight = (norm.weight.detach() + 0.3).clone()
-        assert new_weight.data_ptr() != norm.weight.data_ptr()
-        norm.weight = torch.nn.Parameter(new_weight, requires_grad=False)
-        y4 = norm(x)
-        expected4 = F.rms_norm(x.float(), (64,), norm.weight.float() + 1.0, 1e-5).to(torch.bfloat16)
-        assert torch.equal(y4, expected4)
-
-        # _apply (.to) clears _w_cache.
-        norm.to(dtype=torch.bfloat16)
-        assert norm._w_cache is None
-
-        # Mismatched device in cache forces recomputation.
-        y5 = norm(x)
-        fake_stale = (norm.weight.data_ptr(), torch.device("meta"), int(norm.weight._version),
-                      torch.zeros(64, dtype=torch.float32), norm.weight.dtype, norm.weight)
-        norm._w_cache = fake_stale
-        assert torch.equal(norm(x), y5)
-        assert norm._w_cache[1] == torch.device("cpu")
-
-        # _load_from_state_dict clears _w_cache.
+        # load_state_dict and inference-mode parameter replacement are reflected immediately.
         norm.load_state_dict({"weight": torch.zeros(64, dtype=torch.bfloat16)})
-        assert norm._w_cache is None
         expected_zero = F.rms_norm(x.float(), (64,), torch.ones(64, dtype=torch.float32), 1e-5).to(torch.bfloat16)
         assert torch.equal(norm(x), expected_zero)
 
-        # Inference-mode weight never reuses a stale _w_cache.
         with torch.inference_mode():
             inf_w = torch.full((64,), 0.5, dtype=torch.bfloat16)
         norm.weight = torch.nn.Parameter(inf_w, requires_grad=False)
-        y_inf = norm(x)
-        assert norm._w_cache is None
         expected_inf = F.rms_norm(x.float(), (64,), torch.full((64,), 1.5, dtype=torch.float32), 1e-5).to(torch.bfloat16)
-        assert torch.equal(y_inf, expected_inf)
+        assert torch.equal(norm(x), expected_inf)
 
 
 @pytest.mark.parametrize("sliding_window,prefill_len", [
@@ -603,5 +592,221 @@ def test_chunked_prefill_and_left_padding_with_mixed_ring_and_global_kv():
                 chunks.append(_all_logits(model, h))
             assert (torch.cat(chunks, dim=1) - full_logits).abs().max().item() < 1e-5
             assert all(kv.index == 23 for kv in cache)
+    finally:
+        comfy.model_management.ENABLE_PYTORCH_ATTENTION = prev_attn
+
+
+def test_masked_single_token_decode_matches_unmasked_before_and_after_ring_wrap():
+    """P0 regression: speculative ring with capacity > sliding_window must gather chronological window whenever past+1 > window."""
+    prev_attn = comfy.model_management.ENABLE_PYTORCH_ATTENTION
+    comfy.model_management.ENABLE_PYTORCH_ATTENTION = False
+    try:
+        with torch.inference_mode():
+            model, cfg = _mini_model(torch.float32, sliding_window=8, seed=314)
+            ids = torch.arange(30)[None] % cfg.vocab_size
+            # capacity = 8 + 16 = 24: positions 8..23 exceed sliding_window=8 BEFORE physical wrap at 24; 24..29 are AFTER wrap.
+            cache_unmasked = model.init_kv_cache(1, 32, "cpu", torch.float32, ring_extra=16)
+            cache_masked = model.init_kv_cache(1, 32, "cpu", torch.float32, ring_extra=16)
+            _, _, cache_unmasked = model(ids[:, :10], past_key_values=cache_unmasked)
+            _, _, cache_masked = model(ids[:, :10], past_key_values=cache_masked)
+            for pos in range(10, 28):
+                tok = ids[:, pos:pos + 1]
+                ones_mask = torch.ones((1, pos + 1), dtype=torch.long)
+                h_u, _, cache_unmasked = model(tok, past_key_values=cache_unmasked)
+                h_m, _, cache_masked = model(tok, attention_mask=ones_mask, past_key_values=cache_masked)
+                assert (h_u - h_m).abs().max().item() < 1e-5, f"mismatch at pos={pos}"
+    finally:
+        comfy.model_management.ENABLE_PYTORCH_ATTENTION = prev_attn
+
+
+def test_resume_ordinary_state_with_dflash_persists_ring_extra_and_guards_headroom(monkeypatch, tmp_path):
+    """P0 regression: ordinary generation persists ring_extra=0; resuming with DFlash works inside window and raises cleanly beyond window."""
+    prev_attn = comfy.model_management.ENABLE_PYTORCH_ATTENTION
+    comfy.model_management.ENABLE_PYTORCH_ATTENTION = False
+    try:
+        monkeypatch.setattr(comfy.model_management, "EPHEMERAL_MODELS", [])
+        with torch.inference_mode():
+            # Case 1: exceeds sliding_window=8 -> explicit ValueError instead of tensor copy crash.
+            target_small, _ = _mini_model(torch.float32, sliding_window=8, seed=77, with_dflash=True, dflash_window=16)
+            embeds = target_small.get_input_embeddings()(torch.arange(6)[None]).float()
+            path = str(tmp_path / "ord_small.safetensors")
+            state = comfy.model_state.ModelState.open(path)
+            target_small.generate(embeds.clone(), max_length=4, mtp=False, do_sample=False, execution_dtype=torch.float32, model_state=state)
+            assert state.metadata["ring_extra"] == 0
+            state.flush()
+            state.save(path)
+
+            saved = comfy.model_state.ModelState.open(path, create="never")
+            pending = target_small.model.embed_tokens(torch.tensor([saved.metadata["pending"]]))
+            with pytest.raises(ValueError, match="speculative ring headroom"):
+                target_small.generate(
+                    pending, max_length=6, mtp="dflash8", do_sample=False, execution_dtype=torch.float32,
+                    model_state=saved, position_ids=torch.tensor([[saved.metadata["position"]]]),
+                )
+            # Legacy state missing ring_extra key must also default safely to 0.
+            saved.metadata.pop("ring_extra", None)
+            with pytest.raises(ValueError, match="speculative ring headroom"):
+                target_small.generate(
+                    pending, max_length=6, mtp="dflash8", do_sample=False, execution_dtype=torch.float32,
+                    model_state=saved, position_ids=torch.tensor([[saved.metadata["position"]]]),
+                )
+            saved.release()
+
+            # Case 2: stays within sliding_window=32 -> ordinary -> DFlash resume succeeds and matches uninterrupted generation.
+            target_wide, _ = _mini_model(torch.float32, sliding_window=32, seed=78, with_dflash=True, dflash_window=32)
+            embeds_w = target_wide.get_input_embeddings()(torch.arange(4)[None]).float()
+            expected = target_wide.generate(embeds_w.clone(), max_length=10, mtp=False, do_sample=False, execution_dtype=torch.float32)
+            path2 = str(tmp_path / "ord_wide.safetensors")
+            state2 = comfy.model_state.ModelState.open(path2)
+            first = target_wide.generate(embeds_w.clone(), max_length=4, mtp=False, do_sample=False, execution_dtype=torch.float32, model_state=state2)
+            assert state2.metadata["ring_extra"] == 0
+            state2.flush()
+            state2.save(path2)
+
+            saved2 = comfy.model_state.ModelState.open(path2, create="never")
+            pending2 = target_wide.model.embed_tokens(torch.tensor([saved2.metadata["pending"]]))
+            rest = target_wide.generate(
+                pending2, max_length=6, mtp="dflash8", do_sample=False, execution_dtype=torch.float32,
+                model_state=saved2, position_ids=torch.tensor([[saved2.metadata["position"]]]),
+            )
+            saved2.release()
+            assert first + rest == expected
+    finally:
+        comfy.model_management.ENABLE_PYTORCH_ATTENTION = prev_attn
+
+
+def test_muse_norm_reflects_copy_to_param_weight_patches():
+    """P1 regression: MuseNorm must not serve stale cached weights after comfy.utils.copy_to_param()."""
+    with torch.inference_mode():
+        norm = muse.MuseNorm(32, eps=1e-5, centered=True, device="cpu", dtype=torch.float32)
+        norm.weight.fill_(0.1)
+        x = torch.randn(1, 4, 32)
+        out_before = norm(x)
+
+        new_w = torch.full((32,), 0.75)
+        comfy.utils.copy_to_param(norm, "weight", new_w)
+        out_after = norm(x)
+        expected = muse.rms_norm(x.float(), new_w.float() + 1.0, 1e-5).to(x.dtype)
+        assert (out_after - expected).abs().max().item() < 1e-6
+        assert (out_after - out_before).abs().max().item() > 0.1
+
+
+def test_bf16_drafter_honors_fp32_compute_policy_without_crashing():
+    """P1 regression: BF16 drafter codebooks must not override FP32 policy on CPU or crash under execution_dtype=float32."""
+    prev_attn = comfy.model_management.ENABLE_PYTORCH_ATTENTION
+    comfy.model_management.ENABLE_PYTORCH_ATTENTION = False
+    try:
+        with torch.inference_mode():
+            target, _ = _mini_model(torch.bfloat16, sliding_window=8, seed=606, with_dflash=True, dflash_window=16)
+            embeds = target.get_input_embeddings()(torch.arange(5)[None]).float()
+            expected = target.generate(embeds.clone(), max_length=8, do_sample=False, execution_dtype=torch.float32, mtp=False)
+            # Default CPU policy (generate_dtype -> float32) and explicit float32 both fall back cleanly without bmm dtype error.
+            assert target.generate(embeds.clone(), max_length=8, do_sample=False, mtp="dflash8") == expected
+            assert target.generate(embeds.clone(), max_length=8, do_sample=False, execution_dtype=torch.float32, mtp="dflash8") == expected
+    finally:
+        comfy.model_management.ENABLE_PYTORCH_ATTENTION = prev_attn
+
+
+@pytest.mark.parametrize("mode", [False, "dflash8"])
+def test_saved_state_preserves_and_merges_prompt_penalty_history(monkeypatch, tmp_path, mode):
+    """P1 regression: initial_tokens and newly supplied turn prompt tokens must persist across ModelState resume."""
+    prev_attn = comfy.model_management.ENABLE_PYTORCH_ATTENTION
+    comfy.model_management.ENABLE_PYTORCH_ATTENTION = False
+    try:
+        monkeypatch.setattr(comfy.model_management, "EPHEMERAL_MODELS", [])
+        with torch.inference_mode():
+            target, cfg = _mini_model(torch.float32, sliding_window=8, seed=909, with_dflash=True, dflash_window=16)
+            prompt_ids = [1, 2, 3, 4, 5, 6]
+            embeds = target.get_input_embeddings()(torch.tensor([prompt_ids])).float()
+            settings = dict(do_sample=False, execution_dtype=torch.float32, repetition_penalty=1.4, presence_penalty=0.8)
+            expected = target.generate(embeds.clone(), max_length=12, mtp=False, initial_tokens=prompt_ids, **settings)
+
+            path = str(tmp_path / f"pen_{mode}.safetensors")
+            state = comfy.model_state.ModelState.open(path)
+            first = target.generate(embeds.clone(), max_length=4, mtp=mode, initial_tokens=prompt_ids, model_state=state, **settings)
+            assert set(prompt_ids).issubset(set(state.metadata["penalty_tokens"]))
+            state.flush()
+            state.save(path)
+
+            saved = comfy.model_state.ModelState.open(path, create="never")
+            pending = target.model.embed_tokens(torch.tensor([saved.metadata["pending"]]))
+            rest = target.generate(
+                pending, max_length=8, mtp=mode, initial_tokens=saved.metadata["pending"],
+                model_state=saved, position_ids=torch.tensor([[saved.metadata["position"]]]), **settings,
+            )
+            assert first + rest == expected
+
+            # Newly supplied Turn-2 prompt tokens must also be merged into penalty history.
+            extra_tok = [cfg.vocab_size - 5]
+            extra_emb = target.model.embed_tokens(torch.tensor([saved.metadata["pending"] + extra_tok]))
+            pos_start = saved.metadata["position"]
+            target.generate(
+                extra_emb, max_length=2, mtp=mode, initial_tokens=saved.metadata["pending"] + extra_tok,
+                model_state=saved, position_ids=torch.arange(pos_start, pos_start + 2).unsqueeze(0), **settings,
+            )
+            assert extra_tok[0] in saved.metadata["penalty_tokens"]
+            assert set(prompt_ids).issubset(set(saved.metadata["penalty_tokens"]))
+            saved.release()
+    finally:
+        comfy.model_management.ENABLE_PYTORCH_ATTENTION = prev_attn
+
+
+def test_batched_dflash_penalties_do_not_contaminate_first_sequence():
+    """P1 regression: batch > 1 with DFlash must route safely through target-only path without cross-row penalty contamination."""
+    prev_attn = comfy.model_management.ENABLE_PYTORCH_ATTENTION
+    comfy.model_management.ENABLE_PYTORCH_ATTENTION = False
+    try:
+        with torch.inference_mode():
+            target, cfg = _mini_model(torch.float32, sliding_window=8, seed=411, with_dflash=True, dflash_window=16)
+            emb0 = target.get_input_embeddings()(torch.tensor([[1, 2, 3, 4]])).float()
+            emb1 = target.get_input_embeddings()(torch.tensor([[20, 21, 22, 23]])).float()
+            settings = dict(do_sample=False, execution_dtype=torch.float32, repetition_penalty=1.5, presence_penalty=0.7)
+            single = target.generate(emb0.clone(), max_length=10, mtp=False, **settings)
+            batched = target.generate(torch.cat([emb0, emb1], dim=0), max_length=10, mtp="dflash8", **settings)
+            assert batched == single
+    finally:
+        comfy.model_management.ENABLE_PYTORCH_ATTENTION = prev_attn
+
+
+def test_embedded_tokenizer_clears_truncation_and_padding():
+    """P1 regression: serialized tokenizer truncation/padding settings must not silently drop prompt tokens."""
+    tok = Tokenizer(models.WordLevel({"[UNK]": 0, "one": 1, "two": 2, "three": 3, "four": 4, "<|eot|>": 5}, unk_token="[UNK]"))
+    tok.pre_tokenizer = pre_tokenizers.Whitespace()
+    tok.enable_truncation(max_length=2)
+    tok.enable_padding(length=6, pad_id=0, pad_token="[UNK]")
+    raw_bytes = tok.to_str().encode("utf-8")
+
+    wrapped = muse._MuseTokenizer.from_pretrained(raw_bytes)
+    assert wrapped("one two three four")["input_ids"] == [1, 2, 3, 4]
+
+
+def test_chunked_long_prefill_and_small_input_attention_flag(monkeypatch):
+    """P1 regression: long prefill chunks cleanly (including 1-token tail) and sets small_input=False for seq_len > SPEC_ROWS."""
+    prev_attn = comfy.model_management.ENABLE_PYTORCH_ATTENTION
+    comfy.model_management.ENABLE_PYTORCH_ATTENTION = False
+    try:
+        with torch.inference_mode():
+            target, cfg = _mini_model(torch.float32, sliding_window=8, seed=512, with_dflash=True, dflash_window=16)
+            embeds = target.get_input_embeddings()(torch.arange(25)[None] % cfg.vocab_size).float()
+            expected_base = target.generate(embeds.clone(), max_length=10, do_sample=False, execution_dtype=torch.float32, mtp=False)
+
+            seen_small = []
+            orig_opt = muse.optimized_attention_for_device
+
+            def spy_opt(device, mask=False, small_input=False):
+                seen_small.append(small_input)
+                return orig_opt(device, mask=mask, small_input=small_input)
+
+            monkeypatch.setattr(muse, "optimized_attention_for_device", spy_opt)
+            # Single-shot prefill of 25 > SPEC_ROWS must request small_input=False.
+            target.generate(embeds.clone(), max_length=2, do_sample=False, execution_dtype=torch.float32, mtp=False)
+            assert False in seen_small
+            assert True in seen_small
+
+            # Chunked prefill (chunk=8 on 25 tokens -> 8, 8, 8, 1) must match unchunked generation across all modes.
+            monkeypatch.setattr(muse, "PREFILL_CHUNK_SIZE", 8)
+            assert target.generate(embeds.clone(), max_length=10, do_sample=False, execution_dtype=torch.float32, mtp=False) == expected_base
+            for mode in muse.DFLASH_MODES:
+                assert target.generate(embeds.clone(), max_length=10, do_sample=False, execution_dtype=torch.float32, mtp=mode) == expected_base
     finally:
         comfy.model_management.ENABLE_PYTORCH_ATTENTION = prev_attn
